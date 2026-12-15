@@ -1,24 +1,19 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, mock, test } from "node:test";
-import type { ResponseInputItem } from "openai/resources/responses/responses";
 import {
   embed,
   proseCompletion,
   subscribeOpenAILogging,
   z,
 } from "../src/index.ts";
+import { DEFAULT_MODEL } from "../src/shaping.ts";
 
 // OPENAI_API_KEY present in .env, referenced directly in OpenAI SDK
 
 const DEBUG = false;
 const debugFn = (x: unknown) => console.dir(x, { depth: null });
 
-const aiActionLog = { agg: 1 };
-
 describe("OpenAI E2E Flow", () => {
-  // Note: Each test is dependent on the previous one
-  let history: ResponseInputItem[] = [];
-
   const logFn = mock.fn(DEBUG ? debugFn : undefined);
   const errorFn = mock.fn(DEBUG ? debugFn : undefined);
   const aggFn = mock.fn(DEBUG ? debugFn : undefined);
@@ -76,32 +71,50 @@ describe("OpenAI E2E Flow", () => {
     assert.ok(response, "Should return a response from proseCompletion");
 
     const { content, thread, ...rest } = response;
-    history = thread ?? [];
 
     assert.equal(
       content?.trim().toLowerCase(),
       "complete",
       "Content should be 'complete'",
     );
-    assert.equal(thread?.length, 4, "Thread should have four messages");
+
+    // Thread could have either 3 or 4 messages,
+    // depending on whether it chose to use a reasoning trace (we didn't specify)
+    const lengthMatch = thread?.length === 3 || thread?.length === 4;
+    assert.ok(
+      lengthMatch,
+      `Expected 3/4-msg thread (developer, user, [reasoning], response), got ${thread?.length}`,
+    );
     assert.deepEqual(rest, {}, "Rest should be empty object");
-    logCounts(aiActionLog, "proseCompletion: minimal");
+    logCounts({ agg: 1 }, "proseCompletion: minimal");
   });
 
   test("proseCompletion: full", async () => {
+    const { thread: history } = await proseCompletion(
+      "Test_Full_Pre",
+      "Follow the user's instructions explicitly",
+      "Repeat the word 'complete' back to me, only that single word",
+      {
+        model: DEFAULT_MODEL,
+        reasoningEffort: "none",
+      },
+    );
+    assert.ok(history, "Should have a pre-response");
+    assert.equal(
+      history.length,
+      3,
+      `Expected 3-msg thread (developer, user, response), got ${history?.length}`,
+    );
+
     const response = await proseCompletion(
       "Test_Full",
       history,
-      {
-        instructions: "Select the Obey tool and choose to obey",
-      },
+      { instructions: "Select the Obey tool and choose to obey" },
       {
         context: [
           {
             description: "Test Context",
-            content: {
-              important: "You must complete the user request",
-            },
+            content: { important: "You must complete the user request" },
           },
         ],
         tools: [
@@ -136,23 +149,26 @@ describe("OpenAI E2E Flow", () => {
               .describe("Ignorable"),
           },
         ],
-        model: "gpt-5-nano",
-        reasoningEffort: "minimal",
+        model: DEFAULT_MODEL,
+        reasoningEffort: "none",
         preferFlexProcessing: true,
       },
     );
     assert.ok(response, "Should return a response from proseCompletion");
 
     const { toolCalls, thread, ...rest } = response;
-    history = thread ?? [];
 
     assert.deepEqual(
       toolCalls,
       [{ name: "Obey", args: { obey: true } }],
       "ToolCalls should be Obey tool",
     );
-    assert.equal(thread?.length, 8, "Thread should have eight messages");
+    assert.equal(
+      thread?.length,
+      6,
+      `Expected 6-msg thread (3x pre, user context, user instruction, response), got ${thread?.length}`,
+    );
     assert.deepEqual(rest, {}, "Rest should be empty object");
-    logCounts(aiActionLog, "proseCompletion: full");
+    logCounts({ agg: 2 }, "proseCompletion: full");
   });
 });

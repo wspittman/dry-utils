@@ -35,7 +35,7 @@ npm install dry-utils-openai
 
 Generate structured responses with schema validation. You can also provide additional context and specify a model.
 
-Completions default to `gpt-5-nano` and return the `thread` that you can feed back into later calls.
+Completions default to `gpt-6-luna` and return the `thread` that you can feed back into later calls.
 
 ```typescript
 import { jsonCompletion, z } from "dry-utils-openai";
