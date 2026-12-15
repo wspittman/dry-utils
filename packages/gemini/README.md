@@ -34,7 +34,7 @@ npm install dry-utils-gemini
 
 Generate structured responses with schema validation. The `jsonCompletion` and `proseCompletion` functions return a `thread` object that can be passed to subsequent calls to maintain conversation history.
 
-By default completions target `gemini-2.0-flash-lite`. You can override the model or opt into deeper reasoning per request with the `model` and `reasoningEffort` options.
+Completions use the Interactions API with `store: false` and replay the supplied thread on each request. The default model is `gemini-2.5-flash-lite`. You can override the model or opt into deeper reasoning per request with the `model` and `reasoningEffort` options.
 
 ```typescript
 import { jsonCompletion, z } from "dry-utils-gemini";
@@ -216,12 +216,12 @@ const result = await jsonCompletion(
 
 ### Model Selection
 
-You can specify a different Gemini model using the `model` property in the `options` object. The default is `gemini-2.0-flash-lite`.
+You can specify a different Gemini model using the `model` property in the `options` object. The default is `gemini-2.5-flash-lite`.
 
 ```typescript
 const result = await jsonCompletion("...", "...", "...", someSchema, {
   model: "gemini-1.5-pro-latest", // Specify a different model
-  reasoningEffort: "low", // Optional reasoning budget
+  reasoningEffort: "low", // Optional thinking level
 });
 ```
 

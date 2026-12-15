@@ -1,4 +1,4 @@
-import type { Content, GenerateContentParameters } from "@google/genai";
+import type { Content, Interactions } from "@google/genai";
 import assert from "node:assert/strict";
 import { z } from "zod";
 import {
@@ -6,12 +6,7 @@ import {
   createMessages,
   toolToGeminiTool,
 } from "../src/shaping.ts";
-import type {
-  CompletionOptions,
-  Context,
-  ReasoningEffort,
-  Tool,
-} from "../src/types.ts";
+import type { CompletionOptions, Context, Tool } from "../src/types.ts";
 import { proseSchema } from "../src/zodUtils.ts";
 
 /**
@@ -63,13 +58,6 @@ const fullTools: Tool[] = [
 
 const mp = (x: Partial<CompletionParams>) => ({ ...defaultParams, ...x });
 
-const REASONING_BUDGETS: Record<ReasoningEffort, number> = {
-  minimal: 0,
-  low: 1024,
-  medium: 8192,
-  high: 24576,
-};
-
 /**
  * Templates for valid parameters
  */
@@ -108,7 +96,7 @@ export const ParamTemplates: Record<string, CompletionParams> = {
  * @param used The parameters sent to jsonCompletion or proseCompletion
  */
 export function validateAPIParams(
-  actual: GenerateContentParameters,
+  actual: Interactions.CreateModelInteractionParamsNonStreaming,
   used: CompletionParams,
 ): void {
   const { thread, input, schema, context, tools, model, reasoningEffort } =
@@ -131,30 +119,31 @@ export function validateAPIParams(
   ];
 
   assert.equal(actual.model, model ?? "gemini-2.5-flash-lite", "model");
+
+  assert.equal(actual.store, false);
   assert.deepEqual(
-    actual.contents,
-    createMessages(restOfThread, fullInput, context ?? []),
-    "contents",
+    actual.input,
+    createMessages(restOfThread, fullInput, context ?? []).map(
+      ({ role, parts }) => ({
+        type: role === "model" ? "model_output" : "user_input",
+        content: [
+          {
+            type: "text",
+            text:
+              role === "model"
+                ? JSON.stringify({ content: "complete" })
+                : parts![0]!.text,
+          },
+        ],
+      }),
+    ),
   );
-  assert.deepEqual(
-    actual.config?.systemInstruction,
-    isEmptySystemPrompt ? undefined : systemPrompt,
-    "config.systemInstruction",
+  assert.equal(
+    actual.system_instruction,
+    isEmptySystemPrompt ? undefined : "system prompt",
   );
-  assert.deepEqual(
-    actual.config?.tools,
-    toolsWithSchema.map(toolToGeminiTool),
-    "config.tools",
-  );
-  const expectedThinkingBudget =
-    reasoningEffort === undefined
-      ? undefined
-      : REASONING_BUDGETS[reasoningEffort];
-  assert.deepEqual(
-    actual.config?.thinkingConfig,
-    expectedThinkingBudget === undefined
-      ? undefined
-      : { thinkingBudget: expectedThinkingBudget },
-    "config.thinkingConfig",
-  );
+  assert.deepEqual(actual.tools, toolsWithSchema.map(toolToGeminiTool));
+  assert.equal(actual.tools?.at(-1)?.type, "function");
+  assert.equal(actual.generation_config?.tool_choice, "any");
+  assert.equal(actual.generation_config?.thinking_level, reasoningEffort);
 }

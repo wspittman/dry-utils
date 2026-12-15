@@ -175,6 +175,41 @@ describe("AI: Gemini", () => {
     });
   });
 
+  test("Replays a tool result with the original interaction call ID", async () => {
+    const params = ParamTemplates["default"]!;
+    geminiMock.mockResponseOnce(ResponseTemplates["toolCall"]!);
+    const { thread } = await jsonCall(params);
+    assert.ok(thread);
+    await jsonCall({
+      ...params,
+      thread: [
+        ...thread,
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "my_tool", response: { value: 42 } } },
+          ],
+        },
+      ],
+    });
+    assert.deepEqual(geminiMock.getLastCall().input, [
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+      {
+        type: "function_call",
+        id: "call",
+        name: "my_tool",
+        arguments: { content: "tool call content" },
+      },
+      {
+        type: "function_result",
+        call_id: "call",
+        name: "my_tool",
+        result: { value: 42 },
+      },
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+    ]);
+  });
+
   test("Prose Completion", async () => {
     geminiMock.mockResponseOnce(ResponseTemplates["default"]!);
     const result = await proseCall(ParamTemplates["default"]!);
@@ -209,6 +244,7 @@ describe("AI: Gemini", () => {
     ]);
     assert.equal(aggregate.dense["model"], "gemini-2.5-flash-lite");
     assert.equal(aggregate.dense["contextCount"], 2);
+    assert.equal(aggregate.dense["tokens"], 750);
   });
 
   test("Response Rate Limit", async () => {

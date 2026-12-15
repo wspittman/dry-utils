@@ -1,9 +1,8 @@
-import {
-  FinishReason,
-  type Content,
-  type EmbedContentResponse,
-  type Tool as GeminiTool,
-  type GenerateContentResponse,
+import type {
+  Content,
+  EmbedContentResponse,
+  Interactions,
+  GoogleGenAIInteraction,
 } from "@google/genai";
 import type { ZodType } from "zod";
 import type {
@@ -19,16 +18,57 @@ export function toolToGeminiTool({
   name,
   description,
   parameters,
-}: Tool): GeminiTool {
+}: Tool): Interactions.Function {
   return {
-    functionDeclarations: [
-      {
-        name,
-        description,
-        parameters: parameters ? (toJSONSchema(parameters) as Bag) : undefined,
-      },
-    ],
+    type: "function",
+    name,
+    description,
+    parameters: parameters ? (toJSONSchema(parameters) as Bag) : undefined,
   };
+}
+
+/** Replay local history without leaving synthetic response calls awaiting tool results. */
+export function toInteractionSteps(messages: Content[]): Interactions.Step[] {
+  const steps: Interactions.Step[] = [];
+  for (const { role, parts } of messages) {
+    for (const { text, functionCall, functionResponse } of parts ?? []) {
+      if (functionCall && functionCall.name !== "response") {
+        steps.push({
+          type: "function_call",
+          id: functionCall.id ?? String(steps.length),
+          name: functionCall.name!,
+          arguments: functionCall.args ?? {},
+        });
+      } else if (functionResponse) {
+        const call = steps.findLast(
+          (step) =>
+            step.type === "function_call" &&
+            step.name === functionResponse.name,
+        );
+        const id =
+          functionResponse.id ??
+          (call?.type === "function_call" ? call.id : undefined);
+        if (!id) throw new Error("Missing function call ID");
+        steps.push({
+          type: "function_result",
+          call_id: id,
+          name: functionResponse.name,
+          result: functionResponse.response ?? {},
+        });
+      } else if (text !== undefined || functionCall) {
+        steps.push({
+          type: role === "model" ? "model_output" : "user_input",
+          content: [
+            {
+              type: "text",
+              text: text ?? JSON.stringify(functionCall?.args ?? {}),
+            },
+          ],
+        });
+      }
+    }
+  }
+  return steps;
 }
 
 export function createMessages(
@@ -55,76 +95,37 @@ export function createContent(text: string, role: string = "user"): Content {
 }
 
 export function completionToResponse<T>(
-  completion: GenerateContentResponse,
+  completion: GoogleGenAIInteraction,
   thread: Content[],
   schema: ZodType<T>,
 ): CompletionResponse<T> {
-  const { content, finishReason, finishMessage } =
-    completion.candidates?.[0] ?? {};
-
-  if (!finishReason) {
-    return { error: "No finish reason in response" };
+  const { status, errors, steps } = completion;
+  if (status !== "completed" && status !== "requires_action") {
+    const message = errors?.[0]?.message;
+    return { error: "Interaction " + status + (message ? ": " + message : "") };
   }
-
-  if (
-    [
-      FinishReason.SAFETY,
-      FinishReason.BLOCKLIST,
-      FinishReason.PROHIBITED_CONTENT,
-      FinishReason.SPII,
-    ].includes(finishReason)
-  ) {
-    return { error: `Refusal: ${finishReason}: ${finishMessage}` };
-  }
-
-  if (finishReason === FinishReason.STOP) {
-    if (!content) {
-      return { error: "Finish reason STOP, but content is empty" };
-    }
-
-    const [functionCall] = completion.functionCalls ?? [];
-
-    if (functionCall && functionCall.name !== "response") {
-      const { name, args } = functionCall;
-
-      return !name
-        ? { error: "Function call returned, but name is empty" }
-        : {
-            toolCalls: [
-              {
-                name,
-                args: args ?? {},
-              },
-            ],
-            thread: [...thread, content],
-          };
-    }
-
-    /*
-    https://github.com/google-gemini/cookbook/issues/393
-    Gemini API refuses requests for "JSON response OR tool call"
-    The request must be either for "JSON response" or "freeform response OR tool call".
-
-    As a workaround, we forced the response to be a tool call.
-    We should never receive raw text.
-    */
-    //const rawText = completion.text;
-    //if (rawText) {
-    //  const parsed = JSON.parse(rawText);
-    if (functionCall?.name === "response") {
-      const moreParsed = schema.parse(functionCall.args);
-
-      return {
-        content: moreParsed,
-        thread: [...thread, content],
-      };
-    }
-
-    return { error: "Finish reason STOP, but no text provided" };
-  }
-
+  const calls = steps.filter((step) => step.type === "function_call");
+  const first = calls[0];
+  if (!first) return { error: "No function call in response" };
+  if (calls.some((call) => !call.name))
+    return { error: "Function call returned, but name is empty" };
+  const functionCalls = calls.map(({ id, name, arguments: args }) => ({
+    id,
+    name,
+    args,
+  }));
+  const nextThread = [
+    ...thread,
+    {
+      role: "model",
+      parts: functionCalls.map((functionCall) => ({ functionCall })),
+    },
+  ];
+  if (first.name === "response")
+    return { content: schema.parse(first.arguments), thread: nextThread };
   return {
-    error: `Unexpected Finish Reason: ${finishReason}: ${finishMessage}`,
+    toolCalls: functionCalls.map(({ name, args }) => ({ name, args })),
+    thread: nextThread,
   };
 }
 
