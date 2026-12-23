@@ -30,25 +30,28 @@ export function toolToGeminiTool({
 /** Replay local history without leaving synthetic response calls awaiting tool results. */
 export function toInteractionSteps(messages: Content[]): Interactions.Step[] {
   const steps: Interactions.Step[] = [];
+  const pending: { id: string; name: string }[] = [];
   for (const { role, parts } of messages) {
     for (const { text, functionCall, functionResponse } of parts ?? []) {
       if (functionCall && functionCall.name !== "response") {
+        const id = functionCall.id ?? String(steps.length);
+        const name = functionCall.name!;
+        pending.push({ id, name });
         steps.push({
           type: "function_call",
-          id: functionCall.id ?? String(steps.length),
-          name: functionCall.name!,
+          id,
+          name,
           arguments: functionCall.args ?? {},
         });
       } else if (functionResponse) {
-        const call = steps.findLast(
-          (step) =>
-            step.type === "function_call" &&
-            step.name === functionResponse.name,
+        const index = pending.findIndex((call) =>
+          functionResponse.id != null
+            ? call.id === functionResponse.id
+            : call.name === functionResponse.name,
         );
-        const id =
-          functionResponse.id ??
-          (call?.type === "function_call" ? call.id : undefined);
+        const id = functionResponse.id ?? pending[index]?.id;
         if (!id) throw new Error("Missing function call ID");
+        if (index !== -1) pending.splice(index, 1);
         steps.push({
           type: "function_result",
           call_id: id,
