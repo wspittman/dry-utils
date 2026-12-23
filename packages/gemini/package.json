@@ -1,6 +1,6 @@
 {
   "name": "dry-utils-gemini",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Personal, hyper-specific collection of Gemini API utilities",
   "type": "module",
   "sideEffects": false,
