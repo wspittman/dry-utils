@@ -93,9 +93,17 @@ function simpleCompletionResponse({
   } = steps[0] as Interactions.FunctionCallStep;
   return {
     thread: [
-      { role: "user", parts: [{ text: "system prompt" }] },
-      { role: "user", parts: [{ text: "user input" }] },
-      { role: "model", parts: [{ functionCall: { id, name, args } }] },
+      {
+        type: "system_input",
+        content: [{ type: "text", text: "system prompt" }],
+      },
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+      name === "response"
+        ? {
+            type: "model_output",
+            content: [{ type: "text", text: JSON.stringify(args) }],
+          }
+        : { type: "function_call", id, name, arguments: args },
     ],
     content: name === "response" ? proseSchema.parse(args) : undefined,
     toolCalls: name === "response" ? undefined : [{ name, args }],

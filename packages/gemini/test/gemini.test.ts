@@ -1,3 +1,4 @@
+import type { Interactions } from "@google/genai";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { beforeEach, describe, mock, test } from "node:test";
@@ -175,38 +176,99 @@ describe("AI: Gemini", () => {
     });
   });
 
-  test("Replays a tool result with the original interaction call ID", async () => {
+  for (const call of [jsonCall, proseCall]) {
+    test(
+      call.name +
+        " replays native media and structured replies without mutating history",
+      async () => {
+        const thread: Interactions.Step[] = [
+          {
+            type: "user_input",
+            content: [
+              { type: "text", text: "Look" },
+              { type: "image", mime_type: "image/png", data: "YQ==" },
+            ],
+          },
+          {
+            type: "user_input",
+            content: [
+              {
+                type: "video",
+                uri: "gs://bucket/clip",
+                mime_type: "video/mp4",
+              },
+            ],
+          },
+        ];
+        const original = structuredClone(thread);
+        const params = ParamTemplates["default"]!;
+        const first = await call({ ...params, thread });
+        assert.deepEqual(thread, original);
+        const expected = [
+          ...original,
+          {
+            type: "user_input",
+            content: [{ type: "text", text: "user input" }],
+          },
+          {
+            type: "model_output",
+            content: [{ type: "text", text: '{"content":"complete"}' }],
+          },
+        ];
+        assert.deepEqual(first.thread, expected);
+        await call({ ...params, thread: first.thread!, input: "next" });
+        assert.deepEqual(geminiMock.getLastCall().input, [
+          ...expected,
+          { type: "user_input", content: [{ type: "text", text: "next" }] },
+        ]);
+        assert.deepEqual(first.thread, expected);
+      },
+    );
+  }
+
+  test("Preserves system steps that also update tools", async () => {
+    const thread: Interactions.Step[] = [
+      {
+        type: "system_input",
+        content: [{ type: "text", text: "Update" }],
+        removed_tools: [],
+      },
+    ];
+    await jsonCall({ ...ParamTemplates["default"]!, thread });
+    assert.equal(geminiMock.getLastCall().system_instruction, undefined);
+    assert.deepEqual(geminiMock.getLastCall().input, [
+      ...thread,
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+    ]);
+  });
+
+  test("Replays parallel calls, thought signatures and explicit results in order", async () => {
     const params = ParamTemplates["default"]!;
-    geminiMock.mockResponseOnce(ResponseTemplates["toolCall"]!);
+    const steps: Interactions.Step[] = [
+      { type: "function_call", id: "a", name: "lookup", arguments: { key: 1 } },
+      { type: "thought", signature: "opaque" },
+      { type: "function_call", id: "b", name: "lookup", arguments: { key: 2 } },
+    ];
+    geminiMock.mockResponseOnce({ ...ResponseTemplates["default"]!, steps });
     const { thread } = await jsonCall(params);
     assert.ok(thread);
-    await jsonCall({
-      ...params,
-      thread: [
-        ...thread,
-        {
-          role: "user",
-          parts: [
-            { functionResponse: { name: "my_tool", response: { value: 42 } } },
-          ],
-        },
-      ],
-    });
+    const results: Interactions.Step[] = ["b", "a"].map((call_id) => ({
+      type: "function_result",
+      call_id,
+      name: "lookup",
+      result: { value: call_id },
+    }));
+    await jsonCall({ ...params, thread: [...thread, ...results] });
+    const input = {
+      type: "user_input",
+      content: [{ type: "text", text: "user input" }],
+    };
+    assert.equal(geminiMock.getLastCall().system_instruction, "system prompt");
     assert.deepEqual(geminiMock.getLastCall().input, [
-      { type: "user_input", content: [{ type: "text", text: "user input" }] },
-      {
-        type: "function_call",
-        id: "call",
-        name: "my_tool",
-        arguments: { content: "tool call content" },
-      },
-      {
-        type: "function_result",
-        call_id: "call",
-        name: "my_tool",
-        result: { value: 42 },
-      },
-      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+      input,
+      ...steps,
+      ...results,
+      input,
     ]);
   });
 
@@ -224,11 +286,9 @@ describe("AI: Gemini", () => {
 
     callCounts(defaultLog);
     assert.ok(result.thread, "thread should be defined");
-    assert.ok(
-      result.thread!.every(
-        (message) => message && typeof message.role === "string",
-      ),
-      "thread entries should all be Content objects",
+    assert.deepEqual(
+      result.thread.map((step) => step.type),
+      ["user_input", "model_output"],
     );
   });
 

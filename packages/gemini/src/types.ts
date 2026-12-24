@@ -1,4 +1,4 @@
-import type { Content } from "@google/genai";
+import type { Interactions } from "@google/genai";
 import type { ZodType } from "zod";
 
 export type Bag = Record<string, unknown>;
@@ -25,7 +25,11 @@ export interface Tool {
 }
 
 export interface CompletionResponse<T> {
-  thread?: Content[];
+  /**
+   * Replayable Gemini history. Keep all steps, including thought signatures.
+   * Append a function_result with the matching function_call ID for each pending tool.
+   */
+  thread?: Interactions.Step[];
   content?: T;
   toolCalls?: {
     name: string;

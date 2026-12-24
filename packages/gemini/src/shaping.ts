@@ -1,5 +1,4 @@
 import type {
-  Content,
   EmbedContentResponse,
   Interactions,
   GoogleGenAIInteraction,
@@ -27,79 +26,31 @@ export function toolToGeminiTool({
   };
 }
 
-/** Replay local history without leaving synthetic response calls awaiting tool results. */
-export function toInteractionSteps(messages: Content[]): Interactions.Step[] {
-  const steps: Interactions.Step[] = [];
-  const pending: { id: string; name: string }[] = [];
-  for (const { role, parts } of messages) {
-    for (const { text, functionCall, functionResponse } of parts ?? []) {
-      if (functionCall && functionCall.name !== "response") {
-        const id = functionCall.id ?? String(steps.length);
-        const name = functionCall.name!;
-        pending.push({ id, name });
-        steps.push({
-          type: "function_call",
-          id,
-          name,
-          arguments: functionCall.args ?? {},
-        });
-      } else if (functionResponse) {
-        const index = pending.findIndex((call) =>
-          functionResponse.id != null
-            ? call.id === functionResponse.id
-            : call.name === functionResponse.name,
-        );
-        const id = functionResponse.id ?? pending[index]?.id;
-        if (!id) throw new Error("Missing function call ID");
-        if (index !== -1) pending.splice(index, 1);
-        steps.push({
-          type: "function_result",
-          call_id: id,
-          name: functionResponse.name,
-          result: functionResponse.response ?? {},
-        });
-      } else if (text !== undefined || functionCall) {
-        steps.push({
-          type: role === "model" ? "model_output" : "user_input",
-          content: [
-            {
-              type: "text",
-              text: text ?? JSON.stringify(functionCall?.args ?? {}),
-            },
-          ],
-        });
-      }
-    }
-  }
-  return steps;
-}
-
+/** Append context and the current input without modifying earlier turns. */
 export function createMessages(
-  thread: Content[],
+  thread: Interactions.Step[],
   input: string,
   context: Context[],
-): Content[] {
+): Interactions.Step[] {
+  const userInput = (text: string): Interactions.UserInputStep => ({
+    type: "user_input",
+    content: [{ type: "text", text }],
+  });
   return [
     ...thread,
     ...context.map(({ description, content }) =>
-      createContent(
-        `Useful context: ${description}\n${JSON.stringify(content)}`,
+      userInput(
+        "Useful context: " + description + "\n" + JSON.stringify(content),
       ),
     ),
-    createContent(input),
+    userInput(input),
   ];
 }
 
-export function createContent(text: string, role: string = "user"): Content {
-  return {
-    role,
-    parts: [{ text }],
-  };
-}
-
+/** Keep native steps while resolving the wrapper's response tool locally. */
 export function completionToResponse<T>(
   completion: GoogleGenAIInteraction,
-  thread: Content[],
+  thread: Interactions.Step[],
   schema: ZodType<T>,
 ): CompletionResponse<T> {
   const { status, errors, steps } = completion;
@@ -112,22 +63,22 @@ export function completionToResponse<T>(
   if (!first) return { error: "No function call in response" };
   if (calls.some((call) => !call.name))
     return { error: "Function call returned, but name is empty" };
-  const functionCalls = calls.map(({ id, name, arguments: args }) => ({
-    id,
-    name,
-    args,
-  }));
   const nextThread = [
     ...thread,
-    {
-      role: "model",
-      parts: functionCalls.map((functionCall) => ({ functionCall })),
-    },
+    ...steps.map((step): Interactions.Step =>
+      step.type === "function_call" && step.name === "response"
+        ? {
+            type: "model_output",
+            content: [{ type: "text", text: JSON.stringify(step.arguments) }],
+          }
+        : step,
+    ),
   ];
-  if (first.name === "response")
+  const tools = calls.filter((call) => call.name !== "response");
+  if (!tools.length)
     return { content: schema.parse(first.arguments), thread: nextThread };
   return {
-    toolCalls: functionCalls.map(({ name, args }) => ({ name, args })),
+    toolCalls: tools.map(({ name, arguments: args }) => ({ name, args })),
     thread: nextThread,
   };
 }

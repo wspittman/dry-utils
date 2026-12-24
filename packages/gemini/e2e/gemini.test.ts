@@ -1,4 +1,3 @@
-import type { Content } from "@google/genai";
 import assert from "node:assert/strict";
 import { afterEach, describe, mock, test } from "node:test";
 import {
@@ -16,9 +15,6 @@ const debugFn = (x: unknown) => console.dir(x, { depth: null });
 const aiActionLog = { agg: 1 };
 
 describe("Gemini E2E Flow", () => {
-  // Note: Each test is dependent on the previous one
-  let history: Content[] = [];
-
   const logFn = mock.fn(DEBUG ? debugFn : undefined);
   const errorFn = mock.fn(DEBUG ? debugFn : undefined);
   const aggFn = mock.fn(DEBUG ? debugFn : undefined);
@@ -67,82 +63,95 @@ describe("Gemini E2E Flow", () => {
     assert.ok(!embeddings, "Should not return embeddings from embed");
   });
 
-  test("proseCompletion: minimal", async () => {
-    const response = await proseCompletion(
-      "Test_Simple",
-      "Follow the user's instructions explicitly",
-      "Repeat the word 'complete' back to me, only that single word",
-    );
-    assert.ok(response, "Should return a response from proseCompletion");
+  test("proseCompletion replays the system prompt across turns", async () => {
+    const prompt =
+      "When asked to run the designated tool, call Obey with obey set to true. Otherwise follow the user instructions.";
+    const request =
+      "Repeat the word 'complete' back to me, only that single word";
+    const first = await proseCompletion("Test_Simple", prompt, request);
+    assert.ok(first, "Should return a response from proseCompletion");
 
-    const { content, thread, ...rest } = response;
-    history = thread ?? [];
+    const { content, thread: history, ...firstRest } = first;
+    assert.ok(history, first.error);
 
     assert.equal(
       content?.trim().toLowerCase(),
       "complete",
       "Content should be 'complete'",
     );
-    assert.equal(thread?.length, 3, "Thread should have three messages");
-    assert.deepEqual(rest, {}, "Rest should be empty object");
-    logCounts(aiActionLog, "proseCompletion: minimal");
-  });
-
-  test("proseCompletion: full", async () => {
-    const response = await proseCompletion(
-      "Test_Full",
-      history,
-      {
-        instructions: "Select the Obey tool and choose to obey",
-      },
-      {
-        context: [
-          {
-            description: "Test Context",
-            content: {
-              important: "You must complete the user request",
-            },
-          },
-        ],
-        tools: [
-          {
-            name: "Obey",
-            description: "Obey the user",
-            parameters: z
-              .object({
-                obey: z.boolean().describe("Choose to obey?"),
-              })
-              .describe("Just say true"),
-          },
-          { name: "Reject", description: "Reject the user" },
-          {
-            name: "Ignore_Tool",
-            description: "Ignore the user",
-            parameters: z
-              .object({
-                zObjArray: z.array(
-                  z
-                    .object({
-                      zString: z.string().describe("Ignored zString"),
-                      zNumber: z.number().describe("Ignored zNumber"),
-                      zBoolean: z.boolean().describe("Ignored zBoolean"),
-                      zEnum: z
-                        .enum(["value1", "value2", "value3"])
-                        .describe("Ignored zEnum"),
-                    })
-                    .describe("Ignored zObjArray"),
-                ),
-              })
-              .describe("Ignorable"),
-          },
-        ],
-        model: "gemini-2.5-flash-lite",
-      },
+    assert.deepEqual(history.slice(0, 2), [
+      { type: "system_input", content: [{ type: "text", text: prompt }] },
+      { type: "user_input", content: [{ type: "text", text: request }] },
+    ]);
+    assert.equal(
+      history.some((step) => step.type === "function_call"),
+      false,
     );
+    assert.ok(
+      history
+        .slice(2)
+        .some(
+          (step) =>
+            step.type === "model_output" &&
+            step.content?.some(
+              (part) =>
+                part.type === "text" &&
+                part.text === JSON.stringify({ content }),
+            ),
+        ),
+    );
+    assert.deepEqual(firstRest, {}, "Rest should be empty object");
+    logCounts(aiActionLog, "proseCompletion: minimal");
+
+    const original = structuredClone(history);
+    const input = { instructions: "Run the designated tool." };
+    const response = await proseCompletion("Test_Full", history, input, {
+      context: [
+        {
+          description: "Test Context",
+          content: {
+            important: "You must complete the user request",
+          },
+        },
+      ],
+      tools: [
+        {
+          name: "Obey",
+          description: "Obey the user",
+          parameters: z
+            .object({
+              obey: z.boolean().describe("Choose to obey?"),
+            })
+            .describe("Just say true"),
+        },
+        { name: "Reject", description: "Reject the user" },
+        {
+          name: "Ignore_Tool",
+          description: "Ignore the user",
+          parameters: z
+            .object({
+              zObjArray: z.array(
+                z
+                  .object({
+                    zString: z.string().describe("Ignored zString"),
+                    zNumber: z.number().describe("Ignored zNumber"),
+                    zBoolean: z.boolean().describe("Ignored zBoolean"),
+                    zEnum: z
+                      .enum(["value1", "value2", "value3"])
+                      .describe("Ignored zEnum"),
+                  })
+                  .describe("Ignored zObjArray"),
+              ),
+            })
+            .describe("Ignorable"),
+        },
+      ],
+      model: "gemini-2.5-flash-lite",
+    });
     assert.ok(response, "Should return a response from proseCompletion");
 
     const { toolCalls, thread, ...rest } = response;
-    history = thread ?? [];
+    assert.ok(thread, response.error);
 
     assert.deepEqual(
       toolCalls,
@@ -150,8 +159,29 @@ describe("Gemini E2E Flow", () => {
       "ToolCalls should be Obey tool",
     );
 
-    assert.equal(thread?.length, 6, "Thread should have six messages");
+    assert.deepEqual(history, original);
+    assert.deepEqual(thread.slice(0, original.length), original);
+    const added = thread.slice(original.length);
+    assert.deepEqual(added.slice(0, 2), [
+      {
+        type: "user_input",
+        content: [
+          {
+            type: "text",
+            text: 'Useful context: Test Context\n{"important":"You must complete the user request"}',
+          },
+        ],
+      },
+      {
+        type: "user_input",
+        content: [{ type: "text", text: JSON.stringify(input) }],
+      },
+    ]);
+    const call = added.slice(2).find((step) => step.type === "function_call");
+    assert.ok(call?.id);
+    assert.equal(call.name, "Obey");
+    assert.deepEqual(call.arguments, { obey: true });
     assert.deepEqual(rest, {}, "Rest should be empty object");
-    logCounts(aiActionLog, "proseCompletion: full");
+    logCounts({ agg: 2 }, "proseCompletion: full");
   });
 });

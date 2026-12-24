@@ -1,11 +1,7 @@
-import type { Content, Interactions } from "@google/genai";
+import type { Interactions } from "@google/genai";
 import assert from "node:assert/strict";
 import { z } from "zod";
-import {
-  createContent,
-  createMessages,
-  toolToGeminiTool,
-} from "../src/shaping.ts";
+import { toolToGeminiTool } from "../src/shaping.ts";
 import type { CompletionOptions, Context, Tool } from "../src/types.ts";
 import { proseSchema } from "../src/zodUtils.ts";
 
@@ -14,7 +10,7 @@ import { proseSchema } from "../src/zodUtils.ts";
  */
 export interface CompletionParams {
   action: string;
-  thread: Content[] | string;
+  thread: Interactions.Step[] | string;
   input: string | object;
 
   // jsonCompletion only
@@ -34,16 +30,12 @@ const defaultParams: CompletionParams = {
   schema: proseSchema,
 };
 
-const fullThread: Content[] = [
-  { role: "user", parts: [{ text: "system prompt" }] },
-  { role: "user", parts: [{ text: "user input" }] },
+const fullThread: Interactions.Step[] = [
+  { type: "system_input", content: [{ type: "text", text: "system prompt" }] },
+  { type: "user_input", content: [{ type: "text", text: "user input" }] },
   {
-    parts: [
-      {
-        functionCall: { name: "response", args: { content: "complete" } },
-      },
-    ],
-    role: "model",
+    type: "model_output",
+    content: [{ type: "text", text: '{"content":"complete"}' }],
   },
 ];
 
@@ -102,11 +94,13 @@ export function validateAPIParams(
   const { thread, input, schema, context, tools, model, reasoningEffort } =
     used;
 
-  const fullThread: Content[] =
-    typeof thread === "string" ? [createContent(thread)] : thread;
-  const [systemPrompt, ...restOfThread] = fullThread;
-  const isEmptySystemPrompt = !systemPrompt || !systemPrompt.parts?.[0]?.text;
-
+  const history = typeof thread === "string" ? [] : thread.slice(1);
+  const prompt =
+    typeof thread === "string"
+      ? thread
+      : thread.length
+        ? "system prompt"
+        : undefined;
   const fullInput = typeof input === "string" ? input : JSON.stringify(input);
 
   const toolsWithSchema = [
@@ -121,27 +115,21 @@ export function validateAPIParams(
   assert.equal(actual.model, model ?? "gemini-2.5-flash-lite", "model");
 
   assert.equal(actual.store, false);
-  assert.deepEqual(
-    actual.input,
-    createMessages(restOfThread, fullInput, context ?? []).map(
-      ({ role, parts }) => ({
-        type: role === "model" ? "model_output" : "user_input",
-        content: [
-          {
-            type: "text",
-            text:
-              role === "model"
-                ? JSON.stringify({ content: "complete" })
-                : parts![0]!.text,
-          },
-        ],
-      }),
-    ),
-  );
-  assert.equal(
-    actual.system_instruction,
-    isEmptySystemPrompt ? undefined : "system prompt",
-  );
+  assert.deepEqual(actual.input, [
+    ...history,
+    ...(context ?? []).map(({ description, content }) => ({
+      type: "user_input",
+      content: [
+        {
+          type: "text",
+          text:
+            "Useful context: " + description + "\n" + JSON.stringify(content),
+        },
+      ],
+    })),
+    { type: "user_input", content: [{ type: "text", text: fullInput }] },
+  ]);
+  assert.equal(actual.system_instruction, prompt || undefined);
   assert.deepEqual(actual.tools, toolsWithSchema.map(toolToGeminiTool));
   assert.equal(actual.tools?.at(-1)?.type, "function");
   assert.equal(actual.generation_config?.tool_choice, "any");
