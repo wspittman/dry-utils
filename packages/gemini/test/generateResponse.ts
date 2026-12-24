@@ -1,34 +1,24 @@
-import {
-  FinishReason,
-  type FunctionCall,
-  type GenerateContentResponse,
-  type GenerateContentResponseUsageMetadata,
-} from "@google/genai";
+import type { GoogleGenAIInteraction, Interactions } from "@google/genai";
 import assert from "node:assert/strict";
 import type { CompletionResponse } from "../src/types.ts";
 import { proseSchema } from "../src/zodUtils.ts";
 
 type Completion = CompletionResponse<unknown>;
 
-const usage: GenerateContentResponseUsageMetadata = {
-  promptTokenCount: 500,
-  toolUsePromptTokenCount: 200,
-  cachedContentTokenCount: 100,
-  candidatesTokenCount: 250,
-  thoughtsTokenCount: 50,
-  totalTokenCount: 75,
+const usage = {
+  total_input_tokens: 500,
+  total_tool_use_tokens: 200,
+  total_cached_tokens: 100,
+  total_output_tokens: 250,
+  total_thought_tokens: 50,
+  total_tokens: 750,
 };
-
-const defaultResponse = createResponse(
-  { content: "complete" },
-  FinishReason.STOP,
-);
-
+const defaultResponse = createResponse("response", { content: "complete" });
 export class ClientError extends Error {
   override name = "ClientError";
 }
 const createErr = (code: number) =>
-  new ClientError(`Error Time: { "error": { "code": ${code} }}`);
+  Object.assign(new ClientError("Interaction error"), { status: code });
 
 export const ResponseThrownTemplates: Record<string, [ClientError, string]> = {
   error: [createErr(500), "Gemini Non-Backoff Error"],
@@ -36,28 +26,26 @@ export const ResponseThrownTemplates: Record<string, [ClientError, string]> = {
 
 export const ResponseErrorTemplates: Record<
   string,
-  [GenerateContentResponse, string]
+  [GoogleGenAIInteraction, string]
 > = {
-  noFinishReason: [createResponse({}), "No finish reason in response"],
+  noCall: [
+    { ...defaultResponse, steps: [], status: "completed" },
+    "No function call in response",
+  ],
   refusal: [
-    createResponse({}, FinishReason.SAFETY, "ugly"),
-    "Refusal: SAFETY: ugly",
+    { ...defaultResponse, status: "failed", errors: [{ message: "blocked" }] },
+    "Interaction failed: blocked",
   ],
   emptyFunction: [
-    createResponse({ name: "", args: {} }, FinishReason.STOP),
+    createResponse("", {}),
     "Function call returned, but name is empty",
   ],
 };
-
-export const ResponseTemplates: Record<string, GenerateContentResponse> = {
+export const ResponseTemplates: Record<string, GoogleGenAIInteraction> = {
   default: defaultResponse,
-  toolCall: createResponse(
-    { name: "my_tool", args: { content: "tool call content" } },
-    FinishReason.STOP,
-  ),
+  toolCall: createResponse("my_tool", { content: "tool call content" }),
 };
-
-export const RateLimitTemplate: [ClientError, string, GenerateContentResponse] =
+export const RateLimitTemplate: [ClientError, string, GoogleGenAIInteraction] =
   [createErr(429), "Gemini Back Off Limit Exceeded", defaultResponse];
 
 /**
@@ -80,7 +68,7 @@ export function validateAPIError(actual: Completion, expected: string): void {
  */
 export function validateAPIResponse(
   actual: Completion,
-  used: GenerateContentResponse,
+  used: GoogleGenAIInteraction,
   contentOverride?: unknown,
 ): void {
   const expected = simpleCompletionResponse(used);
@@ -96,58 +84,39 @@ export function validateAPIResponse(
 }
 
 function simpleCompletionResponse({
-  candidates,
-  functionCalls,
-}: GenerateContentResponse): Completion {
-  const candidate = candidates![0]!;
-  const content = candidate.content!;
-  const fn = functionCalls![0]! as Required<FunctionCall>;
-  const { name, args } = fn;
-
+  steps,
+}: GoogleGenAIInteraction): Completion {
+  const {
+    name,
+    arguments: args,
+    id,
+  } = steps[0] as Interactions.FunctionCallStep;
   return {
     thread: [
-      { role: "user", parts: [{ text: "system prompt" }] },
-      { role: "user", parts: [{ text: "user input" }] },
-      content,
+      {
+        type: "system_input",
+        content: [{ type: "text", text: "system prompt" }],
+      },
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+      name === "response"
+        ? {
+            type: "model_output",
+            content: [{ type: "text", text: JSON.stringify(args) }],
+          }
+        : { type: "function_call", id, name, arguments: args },
     ],
     content: name === "response" ? proseSchema.parse(args) : undefined,
-    toolCalls: name === "response" ? undefined : [fn],
+    toolCalls: name === "response" ? undefined : [{ name, args }],
   };
 }
-
 function createResponse(
-  output: Record<string, unknown>,
-  finishReason?: FinishReason,
-  finishMessage?: string,
-) {
-  const response: GenerateContentResponse = {
-    candidates: [
-      {
-        content: {
-          role: "model",
-          parts: [
-            {
-              functionCall:
-                "name" in output && "args" in output
-                  ? (output as FunctionCall)
-                  : {
-                      name: "response",
-                      args: output,
-                    },
-            },
-          ],
-        },
-        finishReason,
-        finishMessage,
-      },
-    ],
-    usageMetadata: usage,
-    get functionCalls() {
-      return [
-        this.candidates?.[0]?.content?.parts?.[0]?.functionCall as FunctionCall,
-      ];
-    },
-  } as GenerateContentResponse;
-
-  return response;
+  name: string,
+  args: Record<string, unknown>,
+): GoogleGenAIInteraction {
+  return {
+    id: "interaction",
+    status: "requires_action",
+    usage,
+    steps: [{ type: "function_call", id: "call", name, arguments: args }],
+  };
 }

@@ -1,6 +1,7 @@
 import assert from "assert/strict";
 import { createRequire } from "node:module";
 import { beforeEach, describe, mock, test } from "node:test";
+import { DEFAULT_MODEL } from "../src/shaping.ts";
 import type { CompletionResponse, EmbeddingResponse } from "../src/types.ts";
 import {
   ParamErrorTemplates,
@@ -204,12 +205,12 @@ describe("AI: OpenAI", () => {
 
     callCounts(defaultLog);
     const aggregate = getLastAggregate();
-    assert.equal(aggregate.blob["model"], "gpt-5-nano");
+    assert.equal(aggregate.blob["model"], DEFAULT_MODEL);
     assert.deepEqual(aggregate.blob["context"], [
       { description: "desc1", content: { a: 1 } },
       { description: "desc2", content: { b: 2 } },
     ]);
-    assert.equal(aggregate.dense["model"], "gpt-5-nano");
+    assert.equal(aggregate.dense["model"], DEFAULT_MODEL);
     assert.equal(aggregate.dense["contextCount"], 2);
   });
 

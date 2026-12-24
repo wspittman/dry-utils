@@ -17,7 +17,7 @@ import type {
   Tool,
 } from "./types.ts";
 
-const DEFAULT_MODEL = "gpt-5-nano";
+export const DEFAULT_MODEL = "gpt-6-luna";
 
 export function toCompleteOptions(
   options: CompletionOptions,

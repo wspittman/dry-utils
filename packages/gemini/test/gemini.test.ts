@@ -1,3 +1,4 @@
+import type { Interactions } from "@google/genai";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { beforeEach, describe, mock, test } from "node:test";
@@ -175,6 +176,102 @@ describe("AI: Gemini", () => {
     });
   });
 
+  for (const call of [jsonCall, proseCall]) {
+    test(
+      call.name +
+        " replays native media and structured replies without mutating history",
+      async () => {
+        const thread: Interactions.Step[] = [
+          {
+            type: "user_input",
+            content: [
+              { type: "text", text: "Look" },
+              { type: "image", mime_type: "image/png", data: "YQ==" },
+            ],
+          },
+          {
+            type: "user_input",
+            content: [
+              {
+                type: "video",
+                uri: "gs://bucket/clip",
+                mime_type: "video/mp4",
+              },
+            ],
+          },
+        ];
+        const original = structuredClone(thread);
+        const params = ParamTemplates["default"]!;
+        const first = await call({ ...params, thread });
+        assert.deepEqual(thread, original);
+        const expected = [
+          ...original,
+          {
+            type: "user_input",
+            content: [{ type: "text", text: "user input" }],
+          },
+          {
+            type: "model_output",
+            content: [{ type: "text", text: '{"content":"complete"}' }],
+          },
+        ];
+        assert.deepEqual(first.thread, expected);
+        await call({ ...params, thread: first.thread!, input: "next" });
+        assert.deepEqual(geminiMock.getLastCall().input, [
+          ...expected,
+          { type: "user_input", content: [{ type: "text", text: "next" }] },
+        ]);
+        assert.deepEqual(first.thread, expected);
+      },
+    );
+  }
+
+  test("Preserves system steps that also update tools", async () => {
+    const thread: Interactions.Step[] = [
+      {
+        type: "system_input",
+        content: [{ type: "text", text: "Update" }],
+        removed_tools: [],
+      },
+    ];
+    await jsonCall({ ...ParamTemplates["default"]!, thread });
+    assert.equal(geminiMock.getLastCall().system_instruction, undefined);
+    assert.deepEqual(geminiMock.getLastCall().input, [
+      ...thread,
+      { type: "user_input", content: [{ type: "text", text: "user input" }] },
+    ]);
+  });
+
+  test("Replays parallel calls, thought signatures and explicit results in order", async () => {
+    const params = ParamTemplates["default"]!;
+    const steps: Interactions.Step[] = [
+      { type: "function_call", id: "a", name: "lookup", arguments: { key: 1 } },
+      { type: "thought", signature: "opaque" },
+      { type: "function_call", id: "b", name: "lookup", arguments: { key: 2 } },
+    ];
+    geminiMock.mockResponseOnce({ ...ResponseTemplates["default"]!, steps });
+    const { thread } = await jsonCall(params);
+    assert.ok(thread);
+    const results: Interactions.Step[] = ["b", "a"].map((call_id) => ({
+      type: "function_result",
+      call_id,
+      name: "lookup",
+      result: { value: call_id },
+    }));
+    await jsonCall({ ...params, thread: [...thread, ...results] });
+    const input = {
+      type: "user_input",
+      content: [{ type: "text", text: "user input" }],
+    };
+    assert.equal(geminiMock.getLastCall().system_instruction, "system prompt");
+    assert.deepEqual(geminiMock.getLastCall().input, [
+      input,
+      ...steps,
+      ...results,
+      input,
+    ]);
+  });
+
   test("Prose Completion", async () => {
     geminiMock.mockResponseOnce(ResponseTemplates["default"]!);
     const result = await proseCall(ParamTemplates["default"]!);
@@ -189,11 +286,9 @@ describe("AI: Gemini", () => {
 
     callCounts(defaultLog);
     assert.ok(result.thread, "thread should be defined");
-    assert.ok(
-      result.thread!.every(
-        (message) => message && typeof message.role === "string",
-      ),
-      "thread entries should all be Content objects",
+    assert.deepEqual(
+      result.thread.map((step) => step.type),
+      ["user_input", "model_output"],
     );
   });
 
@@ -209,6 +304,7 @@ describe("AI: Gemini", () => {
     ]);
     assert.equal(aggregate.dense["model"], "gemini-2.5-flash-lite");
     assert.equal(aggregate.dense["contextCount"], 2);
+    assert.equal(aggregate.dense["tokens"], 750);
   });
 
   test("Response Rate Limit", async () => {

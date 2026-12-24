@@ -1,17 +1,14 @@
 import {
   EmbedContentResponse,
-  FinishReason,
-  FunctionCallingConfigMode,
-  GenerateContentResponse,
   GoogleGenAI,
-  type Content,
+  type GoogleGenAIInteraction,
+  type Interactions,
 } from "@google/genai";
 import { setTimeout } from "node:timers/promises";
 import type { ZodType } from "zod";
 import { diag } from "./diagnostics.ts";
 import {
   completionToResponse,
-  createContent,
   createMessages,
   embeddingToResponse,
   toolToGeminiTool,
@@ -33,27 +30,20 @@ const INITIAL_BACKOFF = 1000;
 const DEFAULT_MODEL = "gemini-2.5-flash-lite";
 const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001";
 
-const REASONING_BUDGETS: Record<ReasoningEffort, number> = {
-  minimal: 0,
-  low: 1024,
-  medium: 8192,
-  high: 24576,
-};
-
 // #region Completion
 
 /**
  * Makes a Gemini prose completion request.
  * Includes automatic retries with exponential backoff for rate limiting.
  * @param action The name of the action for logging purposes.
- * @param thread The conversation thread as returned by a *Completion function, or the initial developer prompt
+ * @param thread An initial system prompt or native Interactions steps, including any media or tool results. Pass the returned thread to continue.
  * @param input The input for generating the completion
  * @param options Optional object containing context and tool definitions
- * @returns An object containing response information
+ * @returns The prose or requested tools with updated history, or an error.
  */
 export async function proseCompletion(
   action: string,
-  thread: Content[] | string,
+  thread: Interactions.Step[] | string,
   input: string | object,
   options?: CompletionOptions,
 ): Promise<CompletionResponse<string>> {
@@ -76,15 +66,15 @@ export async function proseCompletion(
  * Makes a Gemini json completion request.
  * Includes automatic retries with exponential backoff for rate limiting.
  * @param action The name of the action for logging purposes.
- * @param thread The conversation thread as returned by a *Completion function, or the initial developer prompt
+ * @param thread An initial system prompt or native Interactions steps, including any media or tool results. Pass the returned thread to continue.
  * @param input The input for generating the completion
  * @param schema The Zod schema for the completion response
  * @param options Optional object containing context and tool definitions
- * @returns An object containing response information
+ * @returns The validated content or requested tools with updated history, or an error.
  */
 export async function jsonCompletion<T extends object>(
   action: string,
-  thread: Content[] | string,
+  thread: Interactions.Step[] | string,
   input: string | object,
   schema: ZodType<T>,
   {
@@ -96,7 +86,9 @@ export async function jsonCompletion<T extends object>(
 ): Promise<CompletionResponse<T>> {
   // Start thread from initial developer prompt
   if (typeof thread === "string") {
-    thread = [createContent(thread)];
+    thread = thread
+      ? [{ type: "system_input", content: [{ type: "text", text: thread }] }]
+      : [];
   }
 
   // Ensure input is a string
@@ -119,7 +111,7 @@ export async function jsonCompletion<T extends object>(
 async function apiCompletion<T extends object>(
   model: string,
   action: string,
-  thread: Content[],
+  thread: Interactions.Step[],
   input: string,
   schema: ZodType<T>,
   context: Context[],
@@ -127,21 +119,20 @@ async function apiCompletion<T extends object>(
   reasoningEffort?: ReasoningEffort,
 ): Promise<CompletionResponse<T>> {
   let attempt = 0;
-  const [systemPrompt, ...restOfThread] = thread;
-  const isEmptySystemPrompt = !systemPrompt || !systemPrompt.parts?.[0]?.text;
-  const messages = createMessages(restOfThread, input, context);
-  const newThread = [systemPrompt ?? createContent(""), ...messages];
+  const newThread = createMessages(thread, input, context);
+  // Only lift a plain opening instruction. Other system steps can change tools.
+  const first = newThread[0];
+  const prompt =
+    first?.type === "system_input" &&
+    !first.added_tools &&
+    !first.removed_tools &&
+    first.content?.length === 1
+      ? first.content[0]
+      : undefined;
+  const instruction =
+    prompt?.type === "text" && !prompt.annotations ? prompt.text : undefined;
 
-  /*
-  https://github.com/google-gemini/cookbook/issues/393
-  Gemini API refuses requests for "JSON response OR tool call"
-  The request must be either for "JSON response" or "freeform response OR tool call".
-
-  As a workaround, we
-  - Remove the responseMimeType and responseSchema from the request.
-  - Coerce the response schema to be included in the list of tools.
-  - Set the tool config to force a tool selection.
-  */
+  // Force a choice between the structured response and caller-provided tools.
   tools = [
     ...tools,
     {
@@ -151,35 +142,19 @@ async function apiCompletion<T extends object>(
     },
   ];
 
-  const thinkingBudget =
-    reasoningEffort === undefined
-      ? undefined
-      : REASONING_BUDGETS[reasoningEffort];
   const body = {
+    stream: false,
     model,
-    contents: messages,
-    config: {
-      systemInstruction: isEmptySystemPrompt ? undefined : systemPrompt,
-      //responseMimeType: "application/json",
-      //responseSchema: zodToOpenAPISchema(schema),
-      toolConfig: {
-        functionCallingConfig: {
-          mode: FunctionCallingConfigMode.ANY,
-        },
-      },
-      tools: tools.map(toolToGeminiTool),
-      ...(thinkingBudget !== undefined && {
-        thinkingConfig: {
-          thinkingBudget,
-        },
-      }),
-    },
-  };
-
+    store: false,
+    input: instruction === undefined ? newThread : newThread.slice(1),
+    system_instruction: instruction,
+    tools: tools.map(toolToGeminiTool),
+    generation_config: { tool_choice: "any", thinking_level: reasoningEffort },
+  } satisfies Interactions.CreateModelInteractionParamsNonStreaming;
   while (true) {
     try {
       const start = Date.now();
-      const completion = await getClient().models.generateContent(body);
+      const completion = await getClient().interactions.create(body);
       const duration = Date.now() - start;
 
       const response = completionToResponse(completion, newThread, schema);
@@ -264,6 +239,8 @@ export function getClient(): GoogleGenAI {
   if (!_client) {
     _client = new GoogleGenAI({
       apiKey: process.env["GEMINI_API_KEY"],
+      // 12/15/26: "Function calling is not enabled for api version v1. Use api version v1beta instead."
+      apiVersion: "v1beta",
     });
   }
 
@@ -308,6 +285,13 @@ function errorToResponse(
 }
 
 function getErrorType(error: unknown): "429" | "Too Long" | "Other" {
+  if (
+    error instanceof Error &&
+    "status" in error &&
+    typeof error.status === "number"
+  ) {
+    return error.status === 429 ? "429" : "Other";
+  }
   if (error instanceof Error && error.name === "ClientError") {
     try {
       const embeddedMessage = error.message.slice(error.message.indexOf("{"));
@@ -344,11 +328,11 @@ function logLLMAction<T>(
   input: string,
   context: Context[],
   duration: number,
-  apiResponse: GenerateContentResponse,
+  apiResponse: GoogleGenAIInteraction,
   response?: CompletionResponse<T>,
 ) {
   try {
-    if (!apiResponse?.usageMetadata) return;
+    if (!apiResponse?.usage) return;
 
     const blob: Bag = {
       action,
@@ -361,15 +345,13 @@ function logLLMAction<T>(
     };
 
     const {
-      cachedContentTokenCount,
-      candidatesTokenCount,
-      promptTokenCount,
-      thoughtsTokenCount,
-      toolUsePromptTokenCount,
-      totalTokenCount,
-    } = apiResponse.usageMetadata;
-    const { finishReason } = apiResponse.candidates?.[0] ?? {};
-
+      total_cached_tokens: cachedContentTokenCount,
+      total_output_tokens: candidatesTokenCount,
+      total_input_tokens: promptTokenCount,
+      total_thought_tokens: thoughtsTokenCount,
+      total_tool_use_tokens: toolUsePromptTokenCount,
+      total_tokens: totalTokenCount,
+    } = apiResponse.usage;
     const dense: Bag = {
       name: action,
       model,
@@ -393,8 +375,11 @@ function logLLMAction<T>(
       dense["cacheTokens"] = cachedContentTokenCount;
     }
 
-    if (finishReason !== FinishReason.STOP) {
-      dense["finishReason"] = finishReason;
+    if (
+      apiResponse.status !== "completed" &&
+      apiResponse.status !== "requires_action"
+    ) {
+      dense["finishReason"] = apiResponse.status;
     }
 
     if (response) {

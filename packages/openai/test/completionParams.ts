@@ -7,6 +7,7 @@ import {
 import { z } from "zod";
 import {
   createMessages,
+  DEFAULT_MODEL,
   getTextFormat,
   toolToOpenAITool,
 } from "../src/shaping.ts";
@@ -140,7 +141,7 @@ export function validateAPIParams(
 
   const fullInput = typeof input === "string" ? input : JSON.stringify(input);
 
-  assert.equal(actual.model, model ?? "gpt-5-nano", "model");
+  assert.equal(actual.model, model ?? DEFAULT_MODEL, "model");
   assert.deepEqual(
     actual.input,
     createMessages(fullThread, fullInput, { context }),
